@@ -1,7 +1,7 @@
 # FFXI Domain Invasion Auto-Farmer (DomainFarm)
 
 **Author:** Zforninja
-**Version:** 11.7
+**Version:** 11.9
 **Platform:** Final Fantasy XI (Windower 4)
 
 A fully automated, state-machine-driven Lua addon for Windower 4 that continuously farms Domain Invasion across all three Escha zones: **Reisenjima**, **Escha - Zi'Tah**, and **Escha - Ru'Aun** — including the **Mireu** spawn.
@@ -92,8 +92,10 @@ local settings = {
     npc_range       = 3,       -- interaction range for Dimensional Portal / Domain NPC / Confluence
     elvorseal_buff  = 603,     -- buff ID for Elvorseal
     elvorseal_retry = 60,      -- seconds between Elvorseal / "dragon not ready" retries
-    elvorseal_max   = 5,       -- consecutive failures before giving up
-    ring_timeout    = 120,     -- seconds before a ring phase is declared failed
+    elvorseal_max      = 5,    -- consecutive failures before giving up
+    boss_despawn_grace = 15,   -- seconds a boss may be out of tracking range before declared dead
+    start_max_retries  = 15,   -- max 2s retries for //df start while zone_id is nil
+    ring_timeout       = 120,  -- seconds before a ring phase is declared failed
     stuck_timeout   = 12,      -- seconds without movement progress = stuck
     zone_settle     = 4,       -- seconds to wait after arriving in a zone before touching entities
     zone_line_grace = 25,      -- after answering the Confluence's "enter Escha" menu, stand still this long waiting for the zone line before retrying
@@ -127,7 +129,7 @@ local trust_list = {
     {spell = 'Qultada',     alt = nil},
     {spell = 'Koru-Moru',   alt = nil},
     {spell = 'Joachim',     alt = 'Lilisette'},
-    {spell = 'Sylvie (UC)', alt = 'Prishe II'},
+    {spell = 'Sylvie (UC)', mob_name = 'Sylvie', alt = 'Prishe II'},
 }
 ```
 Each entry has a primary `spell` and an optional `alt` fallback if the primary is unavailable.
@@ -168,12 +170,12 @@ If the zone isn't known yet when you type `start` (right after logging in / zoni
 
 | Phase | Name | Watchdog | What Happens |
 | :---: | :--- | :---: | :--- |
-| **1** | Equipping / Using Teleport Ring | 120 s | Scans inventory for any Dimensional Ring, equips it, uses it. Also the escape phase from a wrong zone when the target is Reisenjima (the ring works from anywhere). |
-| **2** | Navigating to Dimensional Portal | 120 s | At the Crag: walks to the Dimensional Portal, interacts, captures its menu from the incoming packet and selects Reisenjima (Option 0 → 2). |
+| **1** | Equipping / Using Teleport Ring | 120 s | Disengages if still in combat (v11.9), scans inventory for any Dimensional Ring, equips it, uses it. Also the escape phase from a wrong zone when the target is Reisenjima (the ring works from anywhere). |
+| **2** | Navigating to Dimensional Portal | 120 s | At the Crag: walks to the Dimensional Portal, interacts, captures its menu from the incoming packet and selects Reisenjima (Option 0 → 2) via `run_action_queue()` (v11.8). |
 | **3** | Approaching Domain Invasion NPC | 180 s | **All three zones.** Walks the zone's waypoint path (Zi'Tah / Ru'Aun), then finds Affi / Dremi / Shiftrix in the entity table and interacts within `npc_range`. The incoming `0x032`/`0x034` menu is captured into `state.domain_menu`. |
 | **4** | Requesting Elvorseal / Warping to Arena | 60 s | Reads the dragon-up / Elvorseal-active bits from the captured menu. Dragon not up → cancels the menu and retries phase 3 after `elvorseal_retry` (stops after `elvorseal_max`). Otherwise fires the ported sequence: Option 14, then 8, 9, (9, 10 if you lack Elvorseal), 11, a same-zone `0x05C` move to the arena landing spot, Option 12 to close — each acked step waits for the server's `0x05C` (5 s fallback). |
-| **5** | Verifying Elvorseal Buff | 1200 s | Confirms Buff ID 603 is active. If not, falls back to phase 3 for a retry. |
-| **6** | Arena Combat & Trusts | 1200 s | Flank position, Trusts, scan for the zone dragon + Mireu (`valid_target` / `spawn_type` filtered). Faces the target, waits a tick, engages; coordinate-based chase. On kill → disengage → advance the rotation immediately. |
+| **5** | Verifying Elvorseal Buff | 1200 s | Confirms Buff ID 603 is active (15 s window). If missing (or if the timer anchor was lost), escapes via `escape_phase()` to re-acquire instead of looping back to the entrance NPC from the arena (v11.8). |
+| **6** | Arena Combat & Trusts | 1200 s | Flank position, Trusts, scan for the zone dragon + Mireu (`valid_target` / `spawn_type` filtered). Checks `pending_advance` before scanning, uses `boss_despawn_grace` (15 s), escapes via `escape_phase()` if Elvorseal drops, and refreshes the watchdog only on HP drops or melee range (v11.8). On kill → disengage → advance the rotation immediately. |
 | **7** | Equipping / Using Warp Ring | 120 s | Disengages, equips and uses the Warp Ring to return to your Home Point. Also the escape phase from a wrong zone when the target is Zi'Tah / Ru'Aun. |
 | **8** | Safe Zone - Superwarping (Home Point) | 120 s | `sw hp qufim island` or `sw hp misareaux coast`. Watches Superwarp's chat: "…found! Retrying…" waits, a terminal "No … found!" fails fast. |
 | **9** | Approaching Undulating Confluence | 180 s | Walks the Qufim / Misareaux tunnel path, then finds the Confluence and interacts. Menu captured into `state.confluence_menu`. |
@@ -276,7 +278,21 @@ It stubs the Windower 4 environment (including Windower's `string:unpack('bN', �
 
 ## 📝 Changelog
 
-### v11.7 (Current)
+### v11.9 (Current)
+- **Phase 1 disengage guard:** Disengages (`input /attack off`) before attempting to use a Dimensional Ring if exiting Reisenjima mid-combat, matching Phase 7 and preventing a 120 s `ring_timeout` stall.
+- **Removed leftover `mark_progress()` in `incoming text`:** Superwarp `'Retrying'` messages no longer keep extending the Phase 8 watchdog clock; retries remain bounded by `sw_retrying_count` and the 120 s watchdog.
+
+### v11.8
+- **Fixed `run_action_queue()` cascading timeout race:** Added per-step tokens (`ack_step` / `ack_wait_step`) and optional `Zone`/`Menu ID` filtering on incoming `0x05C` acks so an older step's timeout can never double-fire a later menu step.
+- **Full cleanup on `stop_bot()`, `logout`, and `watchdog_recover()`:** Bumps `seq_gen` and clears `seq_busy`, `ack_*`, menu snapshots, `enter_sent_at`, and `sw_signal*` so stopped or recovered states cannot keep injecting stale packets.
+- **Eliminated `5 → 4 → 3` and `6 → 4 → 3` arena loops:** When Elvorseal is missing in Phase 5 or Phase 6 (or if `elvorseal_sent_at` is `nil`), the bot leaves via `escape_phase()` instead of looping back to Phase 3 at the arena where the NPC is out of range.
+- **Fixed `movement_stuck()` 5 Hz log spam:** `executeArenaPath()` and the Reisenjima arena walk now clear `state.last_pos` and back off to `delay = 2` when stuck.
+- **Fixed false/double kills and combat watchdog stalls:** Checked `pending_advance` before `get_boss()`, raised despawn grace to `boss_despawn_grace = 15`, and tracked `boss_last_hpp` so the combat watchdog only refreshes on real progress (HP drop or melee range).
+- **Bounded retries & narrower Superwarp chat match:** Capped `cmd_start()` retries (`start_max_retries = 15`, cancellable via `cmd_start_gen`), capped consecutive `'retrying'` signals (`sw_retrying_count > 6`), and required both `'no '` and `'found!'` in `incoming text`.
+- **Hardened packet & library guards:** Wrapped `0x032`/`0x034` `packets.parse` in `pcall`, switched `0x118` to parse `modified or original`, routed Phase 2 Dimensional Portal packets through `run_action_queue()`, moved `maybe_refresh_currency()` below zone/player guards, treated `nil` `npc.distance` as `math.huge`, checked `contents.enabled ~= false` for wardrobes 5–8, guarded `read_domain_status()` and `build_enter_sequence()` in `libs/df_eschawarp.lua`, added `require('logger')` to `libs/df_zones.lua`, and matched `'Sylvie'` via `mob_name` in `libs/df_trusts.lua`.
+- **Throttled HUD redraws:** `update_hud()` now refreshes at 2 Hz (0.5 s) instead of every frame, with immediate forced redraws on start, stop, kills, and `0x118` currency updates.
+
+### v11.7
 - **Fix: running back to the zone entrance / Home Point.** Every re-entry into phase 3 (Domain NPC) or phase 9 (Confluence) restarted the fixed waypoint walk from waypoint 1, which sits at the zone entrance. Two visible symptoms: (a) after picking "enter Escha" at the Undulating Confluence, phase 10 dropped straight back to phase 9 and the character ran toward the Home Point while the zone line was still loading; (b) each "Domain Invasion not active yet, retry" at Affi ran back to the Zi'Tah entrance and then back to Affi. The walk now starts from the nearest waypoint (or is skipped when already at the NPC), and phase 10 waits out a `zone_line_grace` window (default 25 s) before retrying.
 - New settings `zone_line_grace`, `path_skip_range`.
 - Harness: 32 scenarios (three new re-path scenarios; the first one fails against v11.6 and passes against v11.7).
