@@ -13,7 +13,7 @@ local trust_list = {
     {spell = 'Qultada',     alt = nil},
     {spell = 'Koru-Moru',   alt = nil},
     {spell = 'Joachim',     alt = 'Lilisette'},
-    {spell = 'Sylvie (UC)', alt = 'Prishe II'},
+    {spell = 'Sylvie (UC)', mob_name = 'Sylvie', alt = 'Prishe II'},
 }
 
 -- Returns the name of the next trust spell to cast, or nil if the party is
@@ -31,7 +31,7 @@ local function get_missing_trust()
         for i = 0, 5 do
             local member = party['p' .. i]
             if member and member.mob
-               and (member.mob.name == t.spell or (t.alt and member.mob.name == t.alt)) then
+               and (member.mob.name == t.spell or (t.mob_name and member.mob.name == t.mob_name) or (t.alt and member.mob.name == t.alt)) then
                 present = true
                 break
             end

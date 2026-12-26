@@ -75,6 +75,9 @@ end
 -- ~291-292). dragon_state 0 or 3 = not ready; has_elvorseal = buff already
 -- active, in which case the Elvorseal request steps are skipped.
 function M.read_domain_status(menu_params)
+    if type(menu_params) ~= 'string' or #menu_params < 4 then
+        return nil, false
+    end
     local dragon_state  = menu_params:unpack('b2', 1)
     local has_elvorseal = menu_params:unpack('b8', 4) == 0x80
     return dragon_state, has_elvorseal
@@ -146,9 +149,13 @@ end
 -- DomainFarm reaches Reisenjima via its own native Dimensional Portal
 -- handling instead.
 function M.build_enter_sequence(menu)
+    local player = windower.ffxi.get_player()
+    if not player or not player.index or not menu or not menu.npc then
+        return nil
+    end
     local npc, zone, menu_id = menu.npc, menu.zone, menu.menu_id
     local update_request = packets.new('outgoing', 0x016, {
-        ['Target Index'] = windower.ffxi.get_player().index,
+        ['Target Index'] = player.index,
     })
     return {
         {packet = update_request,                            wait_ack = false, delay = 0.3},

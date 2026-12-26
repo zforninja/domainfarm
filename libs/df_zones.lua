@@ -16,6 +16,7 @@
         zone_name_of(id)   -- helper
 ]]
 
+require('logger')
 local res = require('resources')
 
 local function zone_id_of(name)

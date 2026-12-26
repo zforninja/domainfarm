@@ -1,183 +1,6 @@
---[[
-    DomainFarm v11.7
-    Automated Domain Invasion farming for Windower 4.
-
-    Rotation: Reisenjima (Quetzalcoatl) -> Escha-Zi'Tah (Azi Dahaka)
-              -> Escha-Ru'Aun (Naga Raja) -> repeat.
-
-    Alternate spawn: Mireu can appear in place of a zone's dragon (not
-    alongside or after it -- exactly one of the two is ever up per visit),
-    so it's added to every zone's target list and fought the same way the
-    dragon would be (see settings.bonus_targets).
-
-    Dependencies:
-      - Windower 4's stock 'packets' / 'resources' / 'texts' libraries.
-      - libs/df_zones.lua, libs/df_waypoints.lua, libs/df_trusts.lua,
-        libs/df_eschawarp.lua (ship these alongside this file, under the
-        addon's own libs/ folder).
-      - The Superwarp addon must be loaded, but ONLY for Home Point warps
-        (phase 8, used when the target is Escha-Zi'Tah/Ru'Aun and we're
-        starting from a town). Everything else -- the Dimensional Portal to
-        Reisenjima, requesting Elvorseal, entering Escha from the conflux --
-        is done natively with our own packets. See "v11: dropped the
-        Superwarp dependency for..." below for why Home Point warping alone
-        was deliberately NOT brought in-house.
-
-    v11.7: two "runs back to the entrance" fixes, one root cause:
-      - Every re-entry into phase 3 (Domain NPC) or phase 9 (Confluence)
-        restarted the fixed terrain-following waypoint walk from waypoint 1,
-        which sits at the zone entrance / Home Point. So (a) after picking
-        "enter Escha" at the Undulating Confluence, phase 10 saw its menu
-        consumed, dropped back to phase 9 and ran toward the Home Point
-        while the zone line was still loading, and (b) each "Domain
-        Invasion not active yet, retry" loop at Affi ran back to the Zi'Tah
-        entrance and then back to Affi. Now: the walk starts at the NEAREST
-        waypoint (skipped entirely if we're already at the last one or
-        already within reach of the NPC), and phase 10 waits out a zoning
-        grace window (settings.zone_line_grace) before ever retrying.
-
-    v11.6: two HUD fixes/additions:
-      - The kill counter never showed anything but 0. state.kills was
-        incremented in phase 6 and then, in the very same tick, zeroed by
-        advance_rotation() -> reset_arena_tracking() -- and the HUD only
-        drew it while in phase 6, i.e. exactly the window in which it was
-        always 0. Kills are now counted in a session-wide tally
-        (state.total_kills, plus a per-name breakdown in state.kill_log)
-        that no phase transition touches; it is shown on the HUD in every
-        phase and by //df status, and only //df resetkills (or reloading the
-        addon) clears it. The per-visit counter is gone.
-      - New HUD line showing the character's Escha Beads (and Silt). The
-        client only tells us these via the "Currency Info 2" packet
-        (incoming 0x118), which the server sends in reply to an outgoing
-        0x115 request (what the client sends when you open the Currencies 2
-        menu). DomainFarm injects that request on //df start, every
-        settings.currency_refresh seconds while running, and right after a
-        kill is counted, then reads 'Escha Beads' / 'Escha Silt' out of the
-        parsed 0x118. Shown as "?" until the first reply arrives. Packet
-        IDs and field names were checked against Windower's
-        packets/fields.lua (outgoing 0x115 "Currency 2 Menu", incoming
-        0x118 'Escha Beads' u16 @0x4A / 'Escha Silt' s32 @0x4C) but not
-        against a live client -- if the server doesn't answer an injected
-        0x115 the HUD just keeps showing "?" (open the Currencies 2 menu
-        once by hand; that reply is read too).
-        //df beads forces a refresh and logs the values.
-
-    v11.5: two fixes, both cross-checked against real working Windower
-    addon source rather than guessed:
-      - heading_of() was computing atan2(dy, dx) directly. Checked against
-        several independent, working Windower movement/follow addons found
-        in the wild -- they all negate this (-atan2(dy, dx)). The unnegated
-        version produces a mirror-flipped heading, correct only when the
-        target is due east or west -- almost certainly why the character
-        would sometimes keep attacking while facing away from the mob.
-        run_towards()'s default 'vector' mode was never affected (it passes
-        dx/dy straight to windower.ffxi.run(), never through heading_of()),
-        which is why chasing/approaching was never reported as wrong -- only
-        facing (which always goes through turn(), and so always through
-        heading_of()) was.
-      - item_in_inventory() iterated a bag's contents as `for i = 1,
-        (contents.max or 0) do contents[i] ... end`. Every real Windower
-        addon that scans a bag does it with ipairs(get_items(bag)) instead;
-        none reference a `.max` field, which doesn't appear to actually
-        exist on what get_items() returns. Switched to ipairs(), and widened
-        the bag list to include Wardrobe 5-8 (13-16), not just Wardrobe 1-4
-        (0, 8, 10-12). Note: there's a documented Windower/private-server
-        inconsistency in how Wardrobe 5-8 get detected at all (different
-        client-side vs. server-side logic) -- if a ring specifically in one
-        of those four is still not found, that's a known limitation outside
-        what this addon can work around.
-
-    v11.4: Mireu doesn't spawn after a zone's dragon is killed -- it spawns
-    in place of it (exactly one of the two is ever up per visit). The old
-    post-kill logic didn't know that: it waited settings.post_kill_linger
-    (45s) after every kill scanning for a second target that was never
-    coming. Removed that wait entirely -- confirming a kill now disengages
-    (if needed) and calls advance_rotation() immediately. Targeting itself
-    was already correct (Mireu was already in every zone's target set and
-    would be found and engaged whether it or the dragon spawned); only the
-    post-kill wait was wrong.
-
-    v11.3: the initial engage packet used to fire in the same tick as the
-    turn-to-face command. windower.ffxi.turn() needs at least a moment to
-    actually rotate the character, so engaging immediately after could catch
-    the client still mid-turn (reported: not always facing the mob when
-    engaging). engage_when_facing_ready() now turns, waits one tick, then
-    engages. The "stuck, engage from here" fallback had a second version of
-    the same gap -- it never called face_towards() at all before engaging --
-    now fixed the same way.
-
-    v11.2: build_domain_sequence()'s steps (libs/df_eschawarp.lua) now carry
-    a wait_ack flag matching map/escha.lua's wait_packet=0x05C exactly --
-    every step except Option Index 14 needs the real acknowledgement, not a
-    guessed delay. run_action_queue() (replacing the old fixed-delay
-    run_packet_sequence()) waits for the actual incoming 0x05C before firing
-    the next menu selection, falling back to a 5s timeout if one never
-    arrives. This was the reported bug: interacting with Affi in Escha-
-    Zi'Tah never warped to the arena, because a later selection was firing
-    before the server had processed the previous one. build_enter_sequence()
-    (phase 10) is unchanged -- the source shows no such dependency there.
-
-    v11.1: restored the terrain-following waypoint paths to the Domain
-    Invasion NPC (zitah_waypoints/ruaun_waypoints) and the Undulating
-    Confluence (q_waypoints/m_waypoints) that v11.0 had dropped in favor of
-    a pure straight-line walk to the live entity. That was wrong: those
-    paths exist to route around real terrain (a wall, a ledge) between the
-    zone entrance and the NPC, and a straight vector can't do that -- it
-    just walks into whatever's in the way and sits there. Phases 3 and 9 now
-    walk the fixed path first, THEN do the dynamic find-and-interact for the
-    last stretch (see approach_via_waypoints_then_interact()) -- keeping
-    both fixes rather than trading one for the other.
-
-    v11: dropped the Superwarp dependency for Elvorseal requests and Escha
-    entry (previously "sw ew domain" / "sw ew enter"), replacing them with
-    native packet sequences ported from Superwarp's own map/escha.lua
-    (Akaden, BSD-3-Clause; see libs/df_eschawarp.lua for the specific lines
-    each function is based on, and the license notice preserved there).
-    This was reading Superwarp's own do_sub_cmd(): it requires the player be
-    within 6 yalms of the target NPC and does NOT walk there itself -- so
-    DomainFarm's old fixed waypoints only ever solved "am I close enough",
-    never "how do I get there" -- both still matter, see v11.1 above.
-    Home Point warping (phase 8) was deliberately left on Superwarp: it's
-    Superwarp's largest subsystem (fuzzy name matching against every home
-    point in the game, character-specific unlock-bit checks), rebuilding it
-    natively is a much worse cost/benefit trade than the Escha portal work
-    was, and Superwarp already gets that logic right and keeps it patched.
-
-    v11 also splits static data and the new Escha packet logic out into
-    libs/ so this file only holds DomainFarm's own state machine:
-      libs/df_zones.lua      - zone ID resolution, safe/portal/conflux
-                                zone sets, the rotation table
-      libs/df_waypoints.lua  - all waypoint paths: terrain-following walks
-                                to the Domain NPC / Undulating Confluence,
-                                and the post-teleport arena landing walks
-      libs/df_trusts.lua     - trust lineup + missing-trust lookup
-      libs/df_eschawarp.lua  - native Elvorseal/Escha-entry packet builders
-
-    Everything documented in prior passes remains fixed:
-      - all nil-dereference crash sites guarded (player/me/party/res lookups)
-      - menu automation reads Menu ID / Zone from the parsed packet instead
-        of hardcoding it, ignores injected chunks, blocks the client menu
-      - death detected only on status 2/3 (never cutscenes), one-shot latch
-      - disengage before ring/warp phases
-      - per-phase watchdog timeouts, with soft-recovery (2 attempts,
-        refreshed on every actual zone change, not just once per rotation
-        leg) before a hard stop
-      - progress-aware watchdog (mark_progress()) for approach/pathing phases
-      - zone-vs-target mismatch resolved by a single "reality router"
-        (enforce_zone_reality) that runs every tick before phase dispatch
-      - zone routing by zone ID, not by name-string comparison at runtime
-      - party fullness via party1_count, not the p5 proxy
-      - explicit stop/pause on logout; movement halted on unload
-      - zone confirmation gate, post-zone settling window, phase-transition
-        log, //df resume, //df start adopts the DI zone you're standing in
-      - Superwarp's own chat output (phase 8) is read via 'incoming text' so
-        DomainFarm reacts to what Superwarp actually reports instead of only
-        a fixed timer
-]]
-
 _addon.name     = 'DomainFarm'
 _addon.author   = 'Zforninja (hardened rewrite)'
-_addon.version = '11.7'
+_addon.version = '11.9'
 _addon.commands = {'domainfarm', 'df'}
 
 require('logger')
@@ -210,6 +33,8 @@ local settings = {
     elvorseal_buff  = 603,                 -- buff ID for Elvorseal
     elvorseal_retry = 60,                  -- seconds between Elvorseal retries
     elvorseal_max   = 5,                   -- consecutive failures before giving up
+    boss_despawn_grace = 15,               -- seconds a boss may be out of tracking range before declared dead
+    start_max_retries  = 15,               -- max 2s retries for //df start while zone_id is nil
     ring_timeout    = 120,                 -- seconds before a ring phase is declared failed
     stuck_timeout   = 12,                  -- seconds without movement progress = stuck
     zone_settle     = 4,                   -- seconds to wait after arriving in a zone before touching entities
@@ -354,10 +179,18 @@ local state = {
     sw_signal          = nil,          -- 'retrying' | 'failed', read from Superwarp's own chat output (phase 8 only)
     sw_signal_at       = nil,          -- os.time() the signal was captured
     sw_last_sent_at    = nil,          -- os.time() the last sw_* command was issued
-    seq_gen            = 0,            -- bumped on every phase change; invalidates stale action-queue callbacks
-    seq_busy           = false,        -- phase 4/10: an action queue (run_action_queue) is currently in flight
+    sw_retrying_count  = 0,            -- capped count of consecutive Superwarp 'retrying' signals
+    boss_last_hpp      = nil,          -- last observed boss HP% for combat watchdog progress
+    seq_gen            = 0,            -- bumped on every phase change/stop; invalidates stale action-queue callbacks
+    seq_busy           = false,        -- phase 2/4/10: an action queue (run_action_queue) is currently in flight
     ack_wait_gen       = nil,          -- seq_gen value the current step is waiting on an ack for
+    ack_step           = 0,            -- monotonic per-step token preventing stale timeout double-fires
+    ack_wait_step      = nil,          -- active ack_step token awaiting 0x05C
+    ack_zone           = nil,          -- expected zone ID for active 0x05C ack (optional)
+    ack_menu_id        = nil,          -- expected menu ID for active 0x05C ack (optional)
     ack_resume         = nil,          -- function to call when that ack (or its timeout) arrives
+    cmd_start_gen      = 0,            -- cancels pending //df start retry timers on stop/logout/new start
+    hud_last_update    = 0,            -- os.clock() throttle for HUD redraws
 }
 
 -- prerender throttle
@@ -415,8 +248,11 @@ local function kill_breakdown()
     return '  (' .. table.concat(parts, ', ') .. ')'
 end
 
-local function update_hud()
+local function update_hud(force)
     if not hud then return end
+    local now_clk = os.clock()
+    if not force and now_clk - state.hud_last_update < 0.5 then return end
+    state.hud_last_update = now_clk
     local status_text = state.running and '\\cs(100,255,100)[RUNNING]\\cr'
                                        or '\\cs(255,100,100)[PAUSED]\\cr'
     local target = rotation[state.zone_index]
@@ -451,17 +287,31 @@ end
 -- SMALL HELPERS
 -- ==========================================================================
 local function stop_bot(reason)
-    state.running  = false
-    state.phase    = 0
-    state.fighting = false
-    state.hud_note = nil      -- never leave "Zone settling..." etc. on a stopped HUD
-    state.settle_until = nil
+    state.running         = false
+    state.phase           = 0
+    state.fighting        = false
+    state.hud_note        = nil      -- never leave "Zone settling..." etc. on a stopped HUD
+    state.settle_until    = nil
+    state.seq_gen         = state.seq_gen + 1
+    state.cmd_start_gen   = state.cmd_start_gen + 1
+    state.seq_busy        = false
+    state.ack_wait_gen    = nil
+    state.ack_wait_step   = nil
+    state.ack_zone        = nil
+    state.ack_menu_id     = nil
+    state.ack_resume      = nil
+    state.domain_menu     = nil
+    state.confluence_menu = nil
+    state.enter_sent_at   = nil
+    state.sw_signal       = nil
+    state.sw_signal_at    = nil
+    state.sw_retrying_count = 0
     windower.ffxi.run(false)
     if reason then
         state.fail_reason = reason
         error(reason)   -- logger's error(): prints in red, does not raise
     end
-    update_hud()
+    update_hud(true)
 end
 
 -- Central phase transition: resets everything a stale phase could poison.
@@ -477,11 +327,15 @@ local function set_phase(p, reason)
         state.phase_started_at = os.time()
         state.waypoint_index   = 1
         state.last_pos         = nil
-        state.sw_attempts      = 0
-        state.seq_gen          = state.seq_gen + 1   -- invalidate any in-flight action-queue callbacks
-        state.seq_busy         = false
-        state.ack_wait_gen     = nil
-        state.ack_resume       = nil
+        state.sw_attempts       = 0
+        state.sw_retrying_count = 0
+        state.seq_gen           = state.seq_gen + 1   -- invalidate any in-flight action-queue callbacks
+        state.seq_busy          = false
+        state.ack_wait_gen      = nil
+        state.ack_wait_step     = nil
+        state.ack_zone          = nil
+        state.ack_menu_id       = nil
+        state.ack_resume        = nil
         if p == 1 or p == 7 then
             state.ring_started_at = nil
             state.ring_equip_sent = false
@@ -685,7 +539,7 @@ local function item_in_inventory(name)
     -- worth relying on further.
     for _, bag in ipairs({0, 8, 10, 11, 12, 13, 14, 15, 16}) do
         local contents = windower.ffxi.get_items(bag)
-        if contents then
+        if contents and contents.enabled ~= false then
             for _, it in ipairs(contents) do
                 if it and it.id == item_res.id then return true end
             end
@@ -824,6 +678,7 @@ local function reset_arena_tracking()
     state.pending_advance    = false
     state.bonus_seen         = {}
     state.facing_settled     = false
+    state.boss_last_hpp      = nil
 end
 
 -- ==========================================================================
@@ -849,6 +704,8 @@ local function executeArenaPath(wps, label)
     if dist > settings.waypoint_range then
         if movement_stuck(me) then
             stop_running()
+            state.last_pos = nil
+            delay = 2
             log(('Stuck approaching %s; holding position.'):format(label or 'the arena engagement spot'))
             return false
         end
@@ -904,7 +761,7 @@ local function approach_and_interact(names)
         return
     end
 
-    local dist = math.sqrt(npc.distance or 0)
+    local dist = (npc.distance ~= nil) and math.sqrt(npc.distance) or math.huge
     if dist > settings.npc_range then
         if movement_stuck(me) then
             stop_running()
@@ -946,7 +803,7 @@ local ACK_TIMEOUT = 5
 -- Guards against stale callbacks from an abandoned sequence (e.g. a
 -- watchdog recovery mid-sequence) via state.seq_gen, which set_phase()
 -- bumps on every transition.
-local function run_action_queue(steps, on_done)
+local function run_action_queue(steps, on_done, ack_filter)
     local my_gen = state.seq_gen
     local i = 0
     local function next_step()
@@ -954,18 +811,34 @@ local function run_action_queue(steps, on_done)
         i = i + 1
         local step = steps[i]
         if not step then
+            state.seq_busy      = false
+            state.ack_wait_gen  = nil
+            state.ack_wait_step = nil
+            state.ack_zone      = nil
+            state.ack_menu_id   = nil
+            state.ack_resume    = nil
             if on_done then on_done() end
             return
         end
         packets.inject(step.packet)
         if step.wait_ack then
-            state.ack_wait_gen = my_gen
-            state.ack_resume   = next_step
+            state.ack_step      = state.ack_step + 1
+            local this_step     = state.ack_step
+            state.ack_wait_gen  = my_gen
+            state.ack_wait_step = this_step
+            state.ack_zone      = ack_filter and ack_filter.zone or nil
+            state.ack_menu_id   = ack_filter and ack_filter.menu_id or nil
+            state.ack_resume    = next_step
             coroutine.schedule(function()
-                if state.seq_gen == my_gen and state.ack_wait_gen == my_gen then
+                if state.seq_gen == my_gen
+                   and state.ack_wait_gen == my_gen
+                   and state.ack_wait_step == this_step then
                     warning(('Menu sequence: no ack for step %d within %ds; continuing anyway.'):format(i, ACK_TIMEOUT))
-                    state.ack_wait_gen = nil
-                    state.ack_resume   = nil
+                    state.ack_wait_gen  = nil
+                    state.ack_wait_step = nil
+                    state.ack_zone      = nil
+                    state.ack_menu_id   = nil
+                    state.ack_resume    = nil
                     next_step()
                 end
             end, ACK_TIMEOUT)
@@ -1145,6 +1018,19 @@ local function phase_4_domain_menu()
     state.domain_menu = nil
 
     local dragon_state, has_elvorseal = eschawarp.read_domain_status(menu.menu_params)
+    if dragon_state == nil then
+        packets.inject(eschawarp.build_domain_cancel(menu))
+        state.elvorseal_fails = state.elvorseal_fails + 1
+        if state.elvorseal_fails >= settings.elvorseal_max then
+            stop_bot(('Domain NPC menu parameters unreadable %d times. Bot stopped.'):format(state.elvorseal_fails))
+            return
+        end
+        warning(('Domain NPC menu parameters unreadable (attempt %d/%d); retrying in %ds.')
+                :format(state.elvorseal_fails, settings.elvorseal_max, settings.elvorseal_retry))
+        set_phase(3, 'invalid menu_params; retry')
+        delay = settings.elvorseal_retry
+        return
+    end
     if eschawarp.domain_not_ready(dragon_state) then
         packets.inject(eschawarp.build_domain_cancel(menu))
         state.elvorseal_fails = state.elvorseal_fails + 1
@@ -1168,12 +1054,11 @@ local function phase_4_domain_menu()
     end
     log(has_elvorseal and 'Warping to battle...' or 'Getting Elvorseal, then warping to battle...')
     run_action_queue(seq, function()
-        state.seq_busy = false
         state.elvorseal_sent_at = os.time()
         nexttime = os.clock()   -- wake the main loop immediately; total time varied (ack-driven)
         delay = 0
         set_phase(5, 'Elvorseal sequence sent')
-    end)
+    end, {zone = menu.zone, menu_id = menu.menu_id})
     delay = 2   -- re-checked periodically while seq_busy guards against re-entry
 end
 
@@ -1183,17 +1068,22 @@ local function phase_5_verify_elvorseal()
         set_phase(6, 'Elvorseal active')
         return
     end
-    if state.elvorseal_sent_at and os.time() - state.elvorseal_sent_at > 10 then
+    if not state.elvorseal_sent_at then
+        -- Lost anchor (e.g. watchdog recovery); leave instead of stalling 1200s.
+        set_phase(escape_phase(), 'Elvorseal timer missing; leaving to re-acquire')
+        return
+    end
+    if os.time() - state.elvorseal_sent_at > 15 then
         state.elvorseal_fails = state.elvorseal_fails + 1
         if state.elvorseal_fails >= settings.elvorseal_max then
             stop_bot(('Elvorseal failed %d times (event inactive / daily cap / packet sequence out of date?). Bot stopped.')
                      :format(state.elvorseal_fails))
             return
         end
-        log(('Elvorseal not detected (attempt %d/%d). Retrying in %ds.')
+        log(('Elvorseal not detected (attempt %d/%d). Leaving arena to retry in %ds.')
             :format(state.elvorseal_fails, settings.elvorseal_max, settings.elvorseal_retry))
         delay = settings.elvorseal_retry
-        set_phase(4, 'Elvorseal not detected; retry')
+        set_phase(escape_phase(), 'Elvorseal not detected; leaving to retry')
     end
 end
 
@@ -1252,45 +1142,9 @@ local function phase_6_combat(player)
         return
     end
 
-    -- Target liveness bookkeeping with a despawn grace period, so a target that
-    -- merely left tracking range isn't declared dead.
-    if boss then
-        state.fighting = true
-        state.boss_missing_since = nil
-        -- A visible, living target is progress: keep the combat watchdog fresh so
-        -- a long fight is never mistaken for a stall.
-        state.phase_started_at = now
-    elseif state.fighting then
-        if not state.boss_missing_since then
-            state.boss_missing_since = now
-            return
-        elseif now - state.boss_missing_since < 6 then
-            return
-        end
-        -- Confirmed gone. Mireu spawns in place of the zone's dragon, not
-        -- alongside or after it -- exactly one of them is ever up in a given
-        -- visit, and killing whichever one it was clears the arena. No
-        -- reason to linger scanning for a second target that was never
-        -- coming.
-        state.fighting = false
-        state.boss_missing_since = nil
-        local killed = state.target_name or target.boss
-        state.total_kills = state.total_kills + 1
-        state.kill_log[killed] = (state.kill_log[killed] or 0) + 1
-        stop_running()
-        log(('%s defeated or despawned. Arena clear. (kills this session: %d)'):format(killed, state.total_kills))
-        request_currency_info('after kill')   -- beads just changed; refresh the HUD figure
-        state.boss_id = nil
-        state.target_name = nil
-        state.pending_advance = true
-        if player.status == 1 then
-            -- Disengage so we can re-engage a new target (or use a ring later).
-            windower.send_command('input /attack off')
-            delay = 3
-        end
-        return
-    elseif state.pending_advance then
-        -- Disengage completed (or wasn't needed); move on.
+    -- Finish post-kill disengage/advance BEFORE re-scanning so a roaming boss
+    -- re-entering tracking range can never cause a double kill count.
+    if state.pending_advance then
         if player.status == 1 then
             windower.send_command('input /attack off')
             delay = 3
@@ -1301,10 +1155,56 @@ local function phase_6_combat(player)
         return
     end
 
-    -- Elvorseal wore off / rejected mid-phase.
+    -- Elvorseal wore off / rejected mid-phase: leave the arena instead of
+    -- bouncing 6 -> 4 -> 3 with no captured menu and no NPC in range.
     if not isBuffActive(settings.elvorseal_buff) then
         state.fighting = false
-        set_phase(4)
+        stop_running()
+        set_phase(escape_phase(), 'Elvorseal missing in combat; leaving arena')
+        return
+    end
+
+    -- Target liveness bookkeeping with a despawn grace period, so a target that
+    -- merely left tracking range isn't declared dead.
+    if boss then
+        state.fighting = true
+        state.boss_missing_since = nil
+        -- Only refresh the combat watchdog on real progress (HP dropped or
+        -- within melee engage range), not merely because the boss is visible.
+        if boss.hpp ~= nil and (state.boss_last_hpp == nil or boss.hpp < state.boss_last_hpp) then
+            state.boss_last_hpp = boss.hpp
+            state.phase_started_at = now
+        elseif boss.distance ~= nil and math.sqrt(boss.distance) <= settings.engage_range then
+            state.phase_started_at = now
+        end
+    elseif state.fighting then
+        if not state.boss_missing_since then
+            state.boss_missing_since = now
+            return
+        elseif now - state.boss_missing_since < settings.boss_despawn_grace then
+            return
+        end
+        -- Confirmed gone. Mireu spawns in place of the zone's dragon, not
+        -- alongside or after it -- exactly one of them is ever up in a given
+        -- visit, and killing whichever one it was clears the arena.
+        state.fighting = false
+        state.boss_missing_since = nil
+        local killed = state.target_name or target.boss
+        state.total_kills = state.total_kills + 1
+        state.kill_log[killed] = (state.kill_log[killed] or 0) + 1
+        stop_running()
+        log(('%s defeated or despawned. Arena clear. (kills this session: %d)'):format(killed, state.total_kills))
+        request_currency_info('after kill')   -- beads just changed; refresh the HUD figure
+        update_hud(true)
+        state.boss_id = nil
+        state.target_name = nil
+        state.boss_last_hpp = nil
+        state.pending_advance = true
+        if player.status == 1 then
+            -- Disengage so we can re-engage a new target (or use a ring later).
+            windower.send_command('input /attack off')
+            delay = 3
+        end
         return
     end
 
@@ -1316,6 +1216,8 @@ local function phase_6_combat(player)
            and (math.abs(reisen_arena.x - me.x) > 2 or math.abs(reisen_arena.y - me.y) > 2) then
             if movement_stuck(me) then
                 stop_running()
+                state.last_pos = nil
+                delay = 2
                 log('Stuck approaching the Reisenjima arena spot; holding position.')
             else
                 run_towards(reisen_arena.x - me.x, reisen_arena.y - me.y)
@@ -1376,11 +1278,12 @@ local function phase_8_superwarp(zone_id)
     if not safe_zone_ids[zone_id] then return end
 
     if state.sw_signal == 'retrying' then
-        -- Superwarp is already re-issuing this call on its own; don't stack
-        -- a second command on top of its retry loop, just wait it out a
-        -- little longer and re-check.
         state.sw_signal = nil
-        mark_progress()
+        state.sw_retrying_count = state.sw_retrying_count + 1
+        if state.sw_retrying_count > 6 then
+            stop_bot('Superwarp reported "Retrying..." too many times (HP unlocked / addon stuck?). Bot stopped.')
+            return
+        end
         delay = 3
         return
     end
@@ -1439,7 +1342,7 @@ local function seed_waypoint_path(wps, names, label)
     state.wp_path_seeded = true
 
     local npc = find_first_mob_by_name(names)
-    local npc_dist = npc and math.sqrt(npc.distance or 0) or math.huge
+    local npc_dist = (npc and npc.distance ~= nil) and math.sqrt(npc.distance) or math.huge
     local idx, wp_dist = nearest_waypoint_index(wps, me)
 
     if npc_dist <= settings.path_skip_range or idx == #wps then
@@ -1515,8 +1418,13 @@ local function phase_10_enter_escha_menu()
     end
     state.confluence_menu = nil
 
-    log('Entering Escha...')
     local seq = eschawarp.build_enter_sequence(menu)
+    if not seq then
+        set_phase(9, 'player unavailable building Escha entry sequence; retrying')
+        delay = 2
+        return
+    end
+    log('Entering Escha...')
     run_action_queue(seq, function()
         state.seq_busy = false
         state.enter_sent_at = os.time()   -- arm the zone-line grace window (see above)
@@ -1546,7 +1454,15 @@ local function watchdog_recover(zone_id)
     state.wp_path_seeded     = false
     state.enter_sent_at      = nil
     state.sw_attempts       = 0
+    state.sw_retrying_count = 0
     state.elvorseal_sent_at = nil
+    state.seq_gen           = state.seq_gen + 1
+    state.seq_busy          = false
+    state.ack_wait_gen      = nil
+    state.ack_wait_step     = nil
+    state.ack_zone          = nil
+    state.ack_menu_id       = nil
+    state.ack_resume        = nil
 
     if state.phase == 11 then
         -- Still dead / waiting on the home-point menu: just re-send.
@@ -1615,12 +1531,12 @@ windower.register_event('prerender', function()
     nexttime = curtime
     delay = 0.2
 
-    maybe_refresh_currency()
-
     local zone_id = get_zone_id()
     if not zone_id or not res.zones[zone_id] then return end   -- zoning / transition
     local player = windower.ffxi.get_player()
     if not player then return end
+
+    maybe_refresh_currency()
 
     -- A leg that hops through several zones (town -> conflux -> Escha) used
     -- to share one watchdog_recoveries budget across every hop. Refresh it
@@ -1682,17 +1598,22 @@ windower.register_event('prerender', function()
 
     local p = state.phase
     if     p == 1  then
-        -- Pick the first available Dim. Ring on this cycle (cached in state).
-        if not state.selected_tp_ring then
-            state.selected_tp_ring = find_teleport_ring()
+        if player.status == 1 then
+            windower.send_command('input /attack off')
+            delay = 3
+        else
+            -- Pick the first available Dim. Ring on this cycle (cached in state).
             if not state.selected_tp_ring then
-                stop_bot('No Dimensional Ring found in inventory (checked: '
-                         .. table.concat(settings.teleport_rings, ', ') .. '). Bot stopped.')
-                return
+                state.selected_tp_ring = find_teleport_ring()
+                if not state.selected_tp_ring then
+                    stop_bot('No Dimensional Ring found in inventory (checked: '
+                             .. table.concat(settings.teleport_rings, ', ') .. '). Bot stopped.')
+                    return
+                end
+                log('Using ' .. state.selected_tp_ring .. ' for this cycle.')
             end
-            log('Using ' .. state.selected_tp_ring .. ' for this cycle.')
+            process_ring(state.selected_tp_ring)
         end
-        process_ring(state.selected_tp_ring)
     elseif p == 2  then approach_and_interact({'Dimensional Portal'})
     elseif p == 3  then
         local wps = (state.zone_index == 2 and zitah_waypoints) or (state.zone_index == 3 and ruaun_waypoints) or nil
@@ -1731,7 +1652,11 @@ windower.register_event('zone change', function(new_id, old_id)
     state.seq_gen            = state.seq_gen + 1
     state.seq_busy           = false
     state.ack_wait_gen       = nil
+    state.ack_wait_step      = nil
+    state.ack_zone           = nil
+    state.ack_menu_id        = nil
     state.ack_resume         = nil
+    state.sw_retrying_count  = 0
     reset_arena_tracking()
     state.waypoint_index  = 1
     state.last_pos        = nil
@@ -1748,9 +1673,9 @@ windower.register_event('zone change', function(new_id, old_id)
 end)
 
 windower.register_event('logout', function()
+    state.cmd_start_gen = state.cmd_start_gen + 1
     if state.running then
-        state.running = false
-        state.phase   = 0
+        stop_bot(nil)
         log('Logged out: DomainFarm paused. Use //df start after logging back in.')
     end
 end)
@@ -1771,14 +1696,15 @@ windower.register_event('incoming text', function(original, modified)
     if not state.running then return end
     if state.phase ~= 8 then return end
     local text = modified or original
-    if not text or not text:find('found!', 1, true) then return end
+    if not text then return end
+    local lower = text:lower()
+    if not (lower:find('no ', 1, true) and lower:find('found!', 1, true)) then return end
 
     if text:find('Retrying', 1, true) then
-        -- Superwarp is already retrying this call on its own; make sure our
-        -- watchdog doesn't also fire underneath its retry loop, and don't
-        -- stack a second command from our side on the next tick.
+        -- Superwarp is already retrying this call on its own; don't stack a
+        -- second command from our side on the next tick. Bounded by
+        -- sw_retrying_count in phase_8_superwarp() and the Phase 8 watchdog.
         state.sw_signal = 'retrying'
-        mark_progress()
     else
         -- Superwarp gave up on this attempt. Wake the main loop up on the
         -- very next frame instead of leaving it to wait out the rest of the
@@ -1804,9 +1730,21 @@ windower.register_event('incoming chunk', function(id, original, modified, injec
     -- selection.
     if id == 0x05C then
         if state.running and state.ack_wait_gen and state.ack_wait_gen == state.seq_gen then
+            local ok_ack, ack_pkt = pcall(packets.parse, 'incoming', modified or original)
+            if ok_ack and type(ack_pkt) == 'table' then
+                if state.ack_zone and ack_pkt['Zone'] and ack_pkt['Zone'] ~= state.ack_zone then
+                    return
+                end
+                if state.ack_menu_id and ack_pkt['Menu ID'] and ack_pkt['Menu ID'] ~= state.ack_menu_id then
+                    return
+                end
+            end
             local resume = state.ack_resume
-            state.ack_wait_gen = nil
-            state.ack_resume   = nil
+            state.ack_wait_gen  = nil
+            state.ack_wait_step = nil
+            state.ack_zone      = nil
+            state.ack_menu_id   = nil
+            state.ack_resume    = nil
             if resume then resume() end
         end
         return
@@ -1817,11 +1755,11 @@ windower.register_event('incoming chunk', function(id, original, modified, injec
     -- 'Escha Silt' @0x4C); also fires when the player opens the Currencies
     -- 2 menu by hand, so a manual look refreshes the HUD as well.
     if id == 0x118 then
-        local ok, cur = pcall(packets.parse, 'incoming', original)
+        local ok, cur = pcall(packets.parse, 'incoming', modified or original)
         if ok and type(cur) == 'table' then
             if cur['Escha Beads'] ~= nil then state.escha_beads = cur['Escha Beads'] end
             if cur['Escha Silt']  ~= nil then state.escha_silt  = cur['Escha Silt']  end
-            update_hud()
+            update_hud(true)
         end
         return
     end
@@ -1833,34 +1771,37 @@ windower.register_event('incoming chunk', function(id, original, modified, injec
     local npc = state.approach_npc
     if not npc then return end
 
-    local parsed = packets.parse('incoming', modified or original)
-    if not parsed or parsed['NPC'] ~= npc.id then return end
+    local ok_p, parsed = pcall(packets.parse, 'incoming', modified or original)
+    if not ok_p or type(parsed) ~= 'table' or parsed['NPC'] ~= npc.id then return end
 
     local menu_id = parsed['Menu ID']
     local zone_id = parsed['Zone'] or get_zone_id()
     if not menu_id or not zone_id then return end
 
     if state.phase == 2 then
-        -- Dimensional Portal: select the Reisenjima warp option, then
-        -- release the menu after a beat.
-        packets.inject(packets.new('outgoing', 0x05B, {
+        if state.seq_busy then return true end
+        -- Dimensional Portal: route through run_action_queue so seq_gen
+        -- cancels the delayed packet on stop, zone change, or recovery.
+        local p1 = packets.new('outgoing', 0x05B, {
             ['Target']            = npc.id,
             ['Target Index']      = npc.index,
             ['Option Index']      = 0,
             ['Automated Message'] = true,
             ['Zone']              = zone_id,
             ['Menu ID']           = menu_id,
-        }))
-        coroutine.schedule(function()
-            packets.inject(packets.new('outgoing', 0x05B, {
-                ['Target']            = npc.id,
-                ['Target Index']      = npc.index,
-                ['Option Index']      = 2,
-                ['Automated Message'] = false,
-                ['Zone']              = zone_id,
-                ['Menu ID']           = menu_id,
-            }))
-        end, 0.5)
+        })
+        local p2 = packets.new('outgoing', 0x05B, {
+            ['Target']            = npc.id,
+            ['Target Index']      = npc.index,
+            ['Option Index']      = 2,
+            ['Automated Message'] = false,
+            ['Zone']              = zone_id,
+            ['Menu ID']           = menu_id,
+        })
+        run_action_queue({
+            {packet = p1, wait_ack = false, delay = 0.5},
+            {packet = p2, wait_ack = false, delay = 0},
+        })
 
     elseif state.phase == 3 then
         state.domain_menu = {
@@ -1882,16 +1823,23 @@ end)
 -- ==========================================================================
 -- COMMANDS
 -- ==========================================================================
-local function cmd_start(zone_arg)
+local function cmd_start(zone_arg, retry_count, start_gen)
+    if start_gen == nil then
+        state.cmd_start_gen = state.cmd_start_gen + 1
+        start_gen = state.cmd_start_gen
+    elseif start_gen ~= state.cmd_start_gen then
+        return   -- cancelled by //df stop, logout, or a newer //df start
+    end
+    retry_count = retry_count or 0
     local zone_id = get_zone_id()
     if not zone_id then
-        -- Client still loading/zoning right as the command came in. Retrying
-        -- beats routing on a nil zone, which reroute_from_reality can only
-        -- resolve by defaulting to the Warp Ring -- wrong regardless of what
-        -- the actual target is (e.g. Reisenjima needs the Dim. Ring, not a
-        -- warp home).
-        log('Zone not yet known (loading/zoning?); retrying //df start in 2s...')
-        coroutine.schedule(function() cmd_start(zone_arg) end, 2)
+        if retry_count >= settings.start_max_retries then
+            error(('Zone still unknown after %d retries; aborting //df start.'):format(retry_count))
+            return
+        end
+        log(('Zone not yet known (loading/zoning?); retrying //df start (%d/%d) in 2s...')
+            :format(retry_count + 1, settings.start_max_retries))
+        coroutine.schedule(function() cmd_start(zone_arg, retry_count + 1, start_gen) end, 2)
         return
     end
 
@@ -1955,7 +1903,7 @@ local function cmd_start(zone_arg)
     nexttime = os.clock()
     delay = 1
     log('DomainFarm started. NOTE: the Superwarp addon must be loaded for Home Point warps (Zi\'Tah/Ru\'Aun legs).')
-    update_hud()
+    update_hud(true)
 end
 
 -- Restart travel for the CURRENT rotation target from wherever we are.
@@ -2019,7 +1967,7 @@ windower.register_event('addon command', function(...)
     elseif cmd == 'resetkills' then
         state.total_kills = 0
         state.kill_log    = {}
-        update_hud()
+        update_hud(true)
         log('Session kill counter reset.')
 
     elseif cmd == 'mark' then
